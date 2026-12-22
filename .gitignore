@@ -1,0 +1,23 @@
+# Python / Backend
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+backend/.env
+
+# Node / Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env.local
+frontend/.env*.local
+
+# Sensitive local files
+CREDENTIALS.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
