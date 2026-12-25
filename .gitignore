@@ -14,6 +14,7 @@ frontend/.next/
 frontend/out/
 frontend/.env.local
 frontend/.env*.local
+*.tsbuildinfo
 
 # Sensitive local files
 CREDENTIALS.md

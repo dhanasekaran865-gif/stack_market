@@ -40,8 +40,14 @@ async def ws_live(websocket: WebSocket, token: Optional[str] = None):
         return
 
     channels: Set[str] = set()
-    if principal["role"] in ("super_admin", "moderator"):
+    if principal["role"] == "super_admin":
         channels.update({"admin", "public"})
+    elif principal["role"] == "moderator":
+        gid = principal.get("assigned_group_id")
+        if gid is None:
+            await websocket.close(code=4403, reason="Moderator has no assigned group")
+            return
+        channels.update({f"admin:group:{gid}", f"group:{gid}"})
     elif principal["role"] == "team":
         channels.add(f"group:{principal['group_id']}")
         channels.add(f"team:{principal['id']}")
@@ -50,6 +56,14 @@ async def ws_live(websocket: WebSocket, token: Optional[str] = None):
         return
 
     await ws_manager.connect(websocket, channels, principal)
+    if principal["role"] == "team":
+        gid = principal["group_id"]
+        count = await ws_manager.connected_teams_count(gid)
+        await ws_manager.broadcast_many(
+            {"admin", f"admin:group:{gid}"},
+            "presence_updated",
+            {"group_id": gid, "connected_teams": count},
+        )
     try:
         await websocket.send_json({"event": "connected", "data": {"role": principal["role"], "channels": sorted(channels)}})
         while True:
@@ -57,9 +71,19 @@ async def ws_live(websocket: WebSocket, token: Optional[str] = None):
             if msg == "ping":
                 await websocket.send_text('{"event":"pong","data":{}}')
     except WebSocketDisconnect:
-        await ws_manager.disconnect(websocket)
+        pass
     except Exception:
+        pass
+    finally:
         await ws_manager.disconnect(websocket)
+        if principal["role"] == "team":
+            gid = principal["group_id"]
+            count = await ws_manager.connected_teams_count(gid)
+            await ws_manager.broadcast_many(
+                {"admin", f"admin:group:{gid}"},
+                "presence_updated",
+                {"group_id": gid, "connected_teams": count},
+            )
 
 
 @router.websocket("/ws/demo")

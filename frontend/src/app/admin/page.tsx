@@ -60,7 +60,20 @@ export default function AdminDashboardPage() {
 
   useMarketWebSocket(
     "live",
-    (event) => {
+    (event, payload) => {
+      if (event === "presence_updated" && payload?.group_id != null) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                groups: prev.groups.map((g) =>
+                  g.id === payload.group_id ? { ...g, connected_teams: payload.connected_teams } : g
+                ),
+              }
+            : prev
+        );
+        return;
+      }
       if (["bid_placed", "auction_started", "auction_paused", "auction_resumed", "auction_extended", "auction_closed", "category_advanced", "group_updated", "event_reset"].includes(event)) {
         load();
       }

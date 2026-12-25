@@ -25,9 +25,9 @@ class ConnectionManager:
             for ch in channels:
                 self._channels.setdefault(ch, set()).add(websocket)
 
-    async def disconnect(self, websocket: WebSocket) -> None:
+    async def disconnect(self, websocket: WebSocket) -> Optional[Dict[str, Any]]:
         async with self._lock:
-            self._meta.pop(websocket, None)
+            meta = self._meta.pop(websocket, None)
             empty_keys = []
             for ch, conns in self._channels.items():
                 conns.discard(websocket)
@@ -35,6 +35,23 @@ class ConnectionManager:
                     empty_keys.append(ch)
             for k in empty_keys:
                 self._channels.pop(k, None)
+            return meta
+
+    async def _cleanup_dead_sockets(self, dead: list[WebSocket]) -> None:
+        if not dead:
+            return
+        affected_team_groups: Set[int] = set()
+        for ws in dead:
+            meta = await self.disconnect(ws)
+            if meta and meta.get("role") == "team" and meta.get("group_id") is not None:
+                affected_team_groups.add(int(meta["group_id"]))
+        for gid in affected_team_groups:
+            count = await self.connected_teams_count(gid)
+            await self.broadcast_many(
+                {"admin", f"admin:group:{gid}"},
+                "presence_updated",
+                {"group_id": gid, "connected_teams": count},
+            )
 
     async def broadcast(self, channel: str, event: str, data: Any) -> None:
         payload = json.dumps({"event": event, "data": data}, default=str)
@@ -46,8 +63,7 @@ class ConnectionManager:
                 await ws.send_text(payload)
             except Exception:
                 dead.append(ws)
-        for ws in dead:
-            await self.disconnect(ws)
+        await self._cleanup_dead_sockets(dead)
 
     async def broadcast_many(self, channels: Set[str], event: str, data: Any) -> None:
         seen: Set[WebSocket] = set()
@@ -61,8 +77,7 @@ class ConnectionManager:
                 await ws.send_text(payload)
             except Exception:
                 dead.append(ws)
-        for ws in dead:
-            await self.disconnect(ws)
+        await self._cleanup_dead_sockets(dead)
 
     async def send_to_team(self, team_id: int, event: str, data: Any) -> None:
         await self.broadcast(f"team:{team_id}", event, data)

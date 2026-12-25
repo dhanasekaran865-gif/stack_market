@@ -103,11 +103,24 @@ def require_super_admin(principal: Dict[str, Any] = Depends(get_current_principa
 
 
 def require_admin_for_group(admin: Admin, group_id: int) -> None:
-    if admin.role == "moderator" and admin.assigned_group_id is not None and admin.assigned_group_id != group_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: You are only authorized to control your assigned group.",
-        )
+    if admin.role == "moderator":
+        if admin.assigned_group_id is None or admin.assigned_group_id != group_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: You are only authorized to control your assigned group.",
+            )
+
+
+def require_moderator_group_id(admin: Admin) -> Optional[int]:
+    """Return assigned_group_id for moderators (failing closed if missing), or None for super_admin."""
+    if admin.role == "moderator":
+        if admin.assigned_group_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Moderator account has no assigned group.",
+            )
+        return admin.assigned_group_id
+    return None
 
 
 def require_team(principal: Dict[str, Any] = Depends(get_current_principal)) -> Team:
@@ -128,7 +141,12 @@ def verify_ws_token(token: Optional[str], db: Session) -> Optional[Dict[str, Any
     if role in ("super_admin", "moderator") and sub is not None:
         admin = db.query(Admin).filter(Admin.id == int(sub), Admin.is_active.is_(True)).first()
         if admin:
-            return {"role": admin.role, "id": admin.id, "username": admin.username}
+            return {
+                "role": admin.role,
+                "id": admin.id,
+                "username": admin.username,
+                "assigned_group_id": admin.assigned_group_id,
+            }
     if role == "team" and sub is not None:
         team = db.query(Team).filter(Team.id == int(sub), Team.is_active.is_(True)).first()
         if team:
