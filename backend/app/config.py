@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str = "StackMarket@Admin2026"
     ADMIN_EMAIL: str = "admin@stackmarket.local"
 
+    # Optional group-locked moderator passwords (must be explicitly configured to seed moderators)
+    MODERATOR_PASSWORD_A: str | None = None
+    MODERATOR_PASSWORD_B: str | None = None
+    MODERATOR_PASSWORD_C: str | None = None
+    MODERATOR_PASSWORD_D: str | None = None
+
     DEFAULT_STARTING_BUDGET: int = 500
     DEFAULT_BID_INCREMENT: int = 10
     DEFAULT_AUCTION_DURATION_SECONDS: int = 60

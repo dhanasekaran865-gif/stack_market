@@ -224,13 +224,14 @@ class Bid(Base):
     )
     bid_amount: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active_highest")
-    idempotency_key: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     auction: Mapped["Auction"] = relationship()
     team: Mapped["Team"] = relationship()
 
     __table_args__ = (
+        UniqueConstraint("auction_id", "team_id", "idempotency_key", name="uq_bid_auction_team_idemp"),
         CheckConstraint(
             "status IN ('active_highest', 'outbid', 'won', 'lost', 'cancelled')",
             name="ck_bid_status",

@@ -53,16 +53,21 @@ class ConnectionManager:
                 {"group_id": gid, "connected_teams": count},
             )
 
+    async def _send_with_timeout(self, ws: WebSocket, payload: str, timeout: float = 2.0) -> bool:
+        try:
+            await asyncio.wait_for(ws.send_text(payload), timeout=timeout)
+            return True
+        except Exception:
+            return False
+
     async def broadcast(self, channel: str, event: str, data: Any) -> None:
         payload = json.dumps({"event": event, "data": data}, default=str)
         async with self._lock:
             targets = list(self._channels.get(channel, set()))
-        dead: list[WebSocket] = []
-        for ws in targets:
-            try:
-                await ws.send_text(payload)
-            except Exception:
-                dead.append(ws)
+        if not targets:
+            return
+        results = await asyncio.gather(*(self._send_with_timeout(ws, payload) for ws in targets))
+        dead = [ws for ws, ok in zip(targets, results) if not ok]
         await self._cleanup_dead_sockets(dead)
 
     async def broadcast_many(self, channels: Set[str], event: str, data: Any) -> None:
@@ -70,13 +75,12 @@ class ConnectionManager:
         async with self._lock:
             for ch in channels:
                 seen.update(self._channels.get(ch, set()))
+        if not seen:
+            return
+        targets = list(seen)
         payload = json.dumps({"event": event, "data": data}, default=str)
-        dead: list[WebSocket] = []
-        for ws in seen:
-            try:
-                await ws.send_text(payload)
-            except Exception:
-                dead.append(ws)
+        results = await asyncio.gather(*(self._send_with_timeout(ws, payload) for ws in targets))
+        dead = [ws for ws, ok in zip(targets, results) if not ok]
         await self._cleanup_dead_sockets(dead)
 
     async def send_to_team(self, team_id: int, event: str, data: Any) -> None:

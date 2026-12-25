@@ -178,7 +178,12 @@ def get_active_auction_for_group(db: Session, group_id: int) -> Optional[Auction
     )
 
 
-def serialize_group_snapshot(db: Session, group: Group, connected_count: int = 0) -> Dict[str, Any]:
+def serialize_group_snapshot(
+    db: Session,
+    group: Group,
+    connected_count: int = 0,
+    include_wallets: bool = True,
+) -> Dict[str, Any]:
     active_auction = get_active_auction_for_group(db, group.id)
     last_auction = (
         active_auction
@@ -267,15 +272,19 @@ def serialize_group_snapshot(db: Session, group: Group, connected_count: int = 0
         ),
         "category_slots": cat_summary,
         "teams_yet_to_purchase": len(unpurchased_teams),
-        "unpurchased_teams": [
-            {
-                "id": t.id,
-                "team_code": t.team_code,
-                "team_name": t.team_name,
-                "wallet_balance": t.wallet_balance,
-            }
-            for t in unpurchased_teams
-        ],
+        "unpurchased_teams": (
+            [
+                {
+                    "id": t.id,
+                    "team_code": t.team_code,
+                    "team_name": t.team_name,
+                    "wallet_balance": t.wallet_balance,
+                }
+                for t in unpurchased_teams
+            ]
+            if include_wallets
+            else []
+        ),
         "total_spent": total_spent,
         "active_auction": serialize_auction(db, active_auction),
         "last_auction": serialize_auction(db, last_auction),
@@ -327,6 +336,7 @@ def _is_postgres(db: Session) -> bool:
 
 
 def _lock_row(query, db: Session):
+    query = query.populate_existing()
     if _is_postgres(db):
         return query.with_for_update().first()
     return query.first()
@@ -493,7 +503,16 @@ async def place_bid(
         raise HTTPException(status_code=404, detail="Auction not found.")
     group_id = pre[0]
 
+    norm_idemp = idempotency_key.strip() or None if idempotency_key is not None else None
+    insufficient_notif_payload = None
+    bid_broadcast_payload = None
+    outbid_notif_payload = None
+    high_bid_notif_payload = None
+    outbid_target_id: Optional[int] = None
+    result_payload: Optional[Dict[str, Any]] = None
+
     async with get_group_lock(group_id, namespace):
+        db.expire_all()
         # Always re-query inside lock
         auction = _lock_row(db.query(Auction).filter(Auction.id == auction_id), db)
         if not auction:
@@ -502,18 +521,26 @@ async def place_bid(
         if not team or not team.is_active:
             raise HTTPException(status_code=403, detail="Team account is inactive or not found.")
 
-        # Idempotency check
-        if idempotency_key:
-            dup = db.query(Bid).filter(Bid.idempotency_key == idempotency_key).first()
-            if dup:
-                return {"bid_id": dup.id, "auction": serialize_auction(db, auction), "duplicate": True}
-
-        # Rule 1: Group isolation
+        # Rule 1: Group isolation (check before idempotency lookup)
         if auction.group_id != team.group_id:
             raise HTTPException(
                 status_code=403,
                 detail="Access denied: You can only bid inside your assigned group.",
             )
+
+        # Idempotency check scoped strictly to (auction_id, team_id, idempotency_key)
+        if norm_idemp is not None:
+            dup = (
+                db.query(Bid)
+                .filter(
+                    Bid.auction_id == auction.id,
+                    Bid.team_id == team.id,
+                    Bid.idempotency_key == norm_idemp,
+                )
+                .first()
+            )
+            if dup:
+                return {"bid_id": dup.id, "auction": serialize_auction(db, auction), "duplicate": True}
 
         # Rule 2: Auction must be live & not expired on server clock
         now = utcnow()
@@ -596,95 +623,107 @@ async def place_bid(
                 group_id=team.group_id,
             )
             db.commit()
-            await manager.send_to_team(team.id, "notification", _serialize_notification(notif))
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient Stack Coins. Required: {bid_amount} SC, Available: {team.wallet_balance} SC.",
+            insufficient_notif_payload = _serialize_notification(notif)
+        else:
+            # Mark previous highest bidder outbid
+            previous_bidder_id = auction.highest_bidder_team_id
+            if previous_bidder_id is not None:
+                db.query(Bid).filter(
+                    Bid.auction_id == auction.id,
+                    Bid.status == "active_highest",
+                ).update({"status": "outbid"}, synchronize_session=False)
+
+            # Record new bid
+            new_bid = Bid(
+                auction_id=auction.id,
+                team_id=team.id,
+                bid_amount=bid_amount,
+                status="active_highest",
+                idempotency_key=norm_idemp,
+                created_at=now,
             )
+            db.add(new_bid)
 
-        # Mark previous highest bidder outbid
-        previous_bidder_id = auction.highest_bidder_team_id
-        if previous_bidder_id is not None:
-            db.query(Bid).filter(
-                Bid.auction_id == auction.id,
-                Bid.status == "active_highest",
-            ).update({"status": "outbid"}, synchronize_session=False)
+            auction.current_highest_bid = bid_amount
+            auction.highest_bidder_team_id = team.id
 
-        # Record new bid
-        new_bid = Bid(
-            auction_id=auction.id,
-            team_id=team.id,
-            bid_amount=bid_amount,
-            status="active_highest",
-            idempotency_key=idempotency_key,
-            created_at=now,
-        )
-        db.add(new_bid)
+            # Anti-sniping rule
+            anti_snipe_triggered = False
+            if auction.anti_snipe_enabled and ends_at:
+                remaining = (ends_at - now).total_seconds()
+                if 0 < remaining <= auction.anti_snipe_window_seconds:
+                    auction.ends_at = ends_at + timedelta(seconds=auction.anti_snipe_extend_seconds)
+                    auction.extension_count += 1
+                    auction.ending_soon_notified = False
+                    anti_snipe_triggered = True
 
-        auction.current_highest_bid = bid_amount
-        auction.highest_bidder_team_id = team.id
+            outbid_notif = None
+            if previous_bidder_id is not None and previous_bidder_id != team.id:
+                outbid_target_id = previous_bidder_id
+                outbid_notif = _create_notification(
+                    db,
+                    title="You Were Outbid!",
+                    message=f"{team.team_name} placed {bid_amount} SC on {auction.product.product_name}. You can bid again!",
+                    category="outbid",
+                    severity="warning",
+                    team_id=previous_bidder_id,
+                    group_id=auction.group_id,
+                )
 
-        # Anti-sniping rule
-        anti_snipe_triggered = False
-        if auction.anti_snipe_enabled and ends_at:
-            remaining = (ends_at - now).total_seconds()
-            if 0 < remaining <= auction.anti_snipe_window_seconds:
-                auction.ends_at = ends_at + timedelta(seconds=auction.anti_snipe_extend_seconds)
-                auction.extension_count += 1
-                auction.ending_soon_notified = False
-                anti_snipe_triggered = True
-
-        outbid_notif = None
-        if previous_bidder_id is not None and previous_bidder_id != team.id:
-            outbid_notif = _create_notification(
+            high_bid_notif = _create_notification(
                 db,
-                title="You Were Outbid!",
-                message=f"{team.team_name} placed {bid_amount} SC on {auction.product.product_name}. You can bid again!",
-                category="outbid",
-                severity="warning",
-                team_id=previous_bidder_id,
+                title="New Highest Bid",
+                message=(
+                    f"{team.team_name} bid {bid_amount} SC on {auction.product.product_name}"
+                    + (f" (+{auction.anti_snipe_extend_seconds}s anti-snipe extension)" if anti_snipe_triggered else ".")
+                ),
+                category="new_highest_bid",
+                severity="info",
                 group_id=auction.group_id,
             )
 
-        high_bid_notif = _create_notification(
-            db,
-            title="New Highest Bid",
-            message=(
-                f"{team.team_name} bid {bid_amount} SC on {auction.product.product_name}"
-                + (f" (+{auction.anti_snipe_extend_seconds}s anti-snipe extension)" if anti_snipe_triggered else ".")
-            ),
-            category="new_highest_bid",
-            severity="info",
-            group_id=auction.group_id,
+            db.commit()
+            db.refresh(auction)
+            db.refresh(new_bid)
+
+            serialized = serialize_auction(db, auction)
+            bid_broadcast_payload = {
+                "auction": serialized,
+                "bid": {
+                    "id": new_bid.id,
+                    "team_id": team.id,
+                    "team_code": team.team_code,
+                    "team_name": team.team_name,
+                    "bid_amount": bid_amount,
+                    "created_at": now.isoformat(),
+                },
+                "anti_snipe_triggered": anti_snipe_triggered,
+            }
+            if outbid_notif:
+                outbid_notif_payload = _serialize_notification(outbid_notif)
+            high_bid_notif_payload = _serialize_notification(high_bid_notif)
+            result_payload = {"bid_id": new_bid.id, "auction": serialized, "anti_snipe_triggered": anti_snipe_triggered}
+
+    # Broadcast outside per-group lock so slow WS clients never stall bidding
+    if insufficient_notif_payload is not None:
+        await manager.send_to_team(team_id, "notification", insufficient_notif_payload)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient Stack Coins. Required: {bid_amount} SC.",
         )
 
-        db.commit()
-        db.refresh(auction)
-        db.refresh(new_bid)
-
-        serialized = serialize_auction(db, auction)
-        payload = {
-            "auction": serialized,
-            "bid": {
-                "id": new_bid.id,
-                "team_id": team.id,
-                "team_code": team.team_code,
-                "team_name": team.team_name,
-                "bid_amount": bid_amount,
-                "created_at": now.isoformat(),
-            },
-            "anti_snipe_triggered": anti_snipe_triggered,
-        }
+    if bid_broadcast_payload is not None:
         await manager.broadcast_many(
-            {f"group:{auction.group_id}", "admin", "public"},
+            {f"group:{group_id}", "admin", f"admin:group:{group_id}", "public"},
             "bid_placed",
-            payload,
+            bid_broadcast_payload,
         )
-        if outbid_notif:
-            await manager.send_to_team(previous_bidder_id, "notification", _serialize_notification(outbid_notif))
-        await manager.broadcast(f"group:{auction.group_id}", "notification", _serialize_notification(high_bid_notif))
+    if outbid_notif_payload is not None and outbid_target_id is not None:
+        await manager.send_to_team(outbid_target_id, "notification", outbid_notif_payload)
+    if high_bid_notif_payload is not None:
+        await manager.broadcast(f"group:{group_id}", "notification", high_bid_notif_payload)
 
-        return {"bid_id": new_bid.id, "auction": serialized, "anti_snipe_triggered": anti_snipe_triggered}
+    return result_payload  # type: ignore[return-value]
 
 
 async def pause_group_auction(
@@ -847,17 +886,26 @@ async def close_auction_internal(
         return None
     group_id = pre[0]
 
+    serialized = None
+    winner_payload = None
+    notif_payloads: List[Tuple[Optional[int], int, Dict[str, Any]]] = []
+
     async with get_group_lock(group_id, namespace):
+        db.expire_all()
         auction = _lock_row(db.query(Auction).filter(Auction.id == auction_id), db)
         if not auction or auction.status in ("closed", "cancelled"):
             return serialize_auction(db, auction) if auction else None
 
         now = utcnow()
+        if reason == "timer_expired":
+            ends_at = ensure_utc(auction.ends_at)
+            if auction.status != "live" or not ends_at or ends_at > now:
+                return None
+
         auction.status = "closed"
         auction.closed_at = now
         auction.remaining_seconds_on_pause = None
 
-        winner_payload = None
         notifications_to_push: List[Tuple[Optional[int], int, Notification]] = []
 
         if auction.highest_bidder_team_id is not None and auction.current_highest_bid is not None:
@@ -1007,18 +1055,21 @@ async def close_auction_internal(
         db.refresh(auction)
 
         serialized = serialize_auction(db, auction)
-        await manager.broadcast_many(
-            {f"group:{auction.group_id}", "admin", "public"},
-            "auction_closed",
-            {"auction": serialized, "winner": winner_payload, "reason": reason},
-        )
-        for tid, gid, n in notifications_to_push:
-            if tid is not None:
-                await manager.send_to_team(tid, "notification", _serialize_notification(n))
-            else:
-                await manager.broadcast(f"group:{gid}", "notification", _serialize_notification(n))
+        notif_payloads = [(tid, gid, _serialize_notification(n)) for tid, gid, n in notifications_to_push]
 
-        return {"auction": serialized, "winner": winner_payload}
+    # Broadcast outside per-group lock
+    await manager.broadcast_many(
+        {f"group:{group_id}", "admin", f"admin:group:{group_id}", "public"},
+        "auction_closed",
+        {"auction": serialized, "winner": winner_payload, "reason": reason},
+    )
+    for tid, gid, n_payload in notif_payloads:
+        if tid is not None:
+            await manager.send_to_team(tid, "notification", n_payload)
+        else:
+            await manager.broadcast(f"group:{gid}", "notification", n_payload)
+
+    return {"auction": serialized, "winner": winner_payload}
 
 
 async def advance_group_category(
@@ -1103,14 +1154,18 @@ async def advance_group_category(
         db.commit()
         db.refresh(group)
 
-        snap = serialize_group_snapshot(db, group)
-        await manager.broadcast_many(
-            {f"group:{group.id}", "admin", "public"},
-            "category_advanced",
-            snap,
-        )
-        await manager.broadcast(f"group:{group.id}", "notification", _serialize_notification(notif))
-        return snap
+        snap = serialize_group_snapshot(db, group, include_wallets=True)
+        public_snap = serialize_group_snapshot(db, group, include_wallets=False)
+        notif_payload = _serialize_notification(notif)
+
+    await manager.broadcast_many(
+        {f"group:{group_id}", "admin", f"admin:group:{group_id}"},
+        "category_advanced",
+        snap,
+    )
+    await manager.broadcast("public", "category_advanced", public_snap)
+    await manager.broadcast(f"group:{group_id}", "notification", notif_payload)
+    return snap
 
 
 async def manual_allocate_product(
@@ -1208,10 +1263,15 @@ async def manual_allocate_product(
         )
         db.commit()
 
-        await manager.send_to_team(team.id, "notification", _serialize_notification(notif))
-        snap = serialize_group_snapshot(db, group)
-        await manager.broadcast_many({f"group:{group_id}", "admin", "public"}, "group_updated", snap)
-        return {"purchase_id": purchase.id, "team_id": team.id, "product": product.product_name, "price": price, "balance_after": team.wallet_balance}
+        notif_payload = _serialize_notification(notif)
+        snap = serialize_group_snapshot(db, group, include_wallets=True)
+        public_snap = serialize_group_snapshot(db, group, include_wallets=False)
+        alloc_result = {"purchase_id": purchase.id, "team_id": team.id, "product": product.product_name, "price": price, "balance_after": team.wallet_balance}
+
+    await manager.send_to_team(team_id, "notification", notif_payload)
+    await manager.broadcast_many({f"group:{group_id}", "admin", f"admin:group:{group_id}"}, "group_updated", snap)
+    await manager.broadcast("public", "group_updated", public_snap)
+    return alloc_result
 
 
 async def override_closed_auction(
@@ -1305,11 +1365,18 @@ async def override_closed_auction(
         )
         db.commit()
 
+        snap = None
+        public_snap = None
         group = db.query(Group).filter(Group.id == auction.group_id).first()
         if group:
-            snap = serialize_group_snapshot(db, group)
-            await manager.broadcast_many({f"group:{group.id}", "admin", "public"}, "group_updated", snap)
-        return {"auction_id": auction.id, "previous": old_details, "new": new_details, "reason": reason}
+            snap = serialize_group_snapshot(db, group, include_wallets=True)
+            public_snap = serialize_group_snapshot(db, group, include_wallets=False)
+        override_result = {"auction_id": auction.id, "previous": old_details, "new": new_details, "reason": reason}
+
+    if snap is not None and public_snap is not None:
+        await manager.broadcast_many({f"group:{auction.group_id}", "admin", f"admin:group:{auction.group_id}"}, "group_updated", snap)
+        await manager.broadcast("public", "group_updated", public_snap)
+    return override_result
 
 
 async def process_expired_auctions(
@@ -1318,13 +1385,13 @@ async def process_expired_auctions(
     namespace: str = "prod",
 ) -> None:
     """Called periodically by FastAPI background task to enforce authoritative server-side timers."""
+    expired_ids: List[int] = []
+    ending_soon_events: List[Tuple[int, Dict[str, Any]]] = []
+
     db = session_factory()
     try:
         now = utcnow()
         live_auctions = db.query(Auction).filter(Auction.status == "live").all()
-        expired_ids: List[int] = []
-        ending_soon_events: List[Tuple[int, Notification]] = []
-
         for a in live_auctions:
             ends_at = ensure_utc(a.ends_at)
             if not ends_at:
@@ -1342,18 +1409,30 @@ async def process_expired_auctions(
                     severity="warning",
                     group_id=a.group_id,
                 )
-                ending_soon_events.append((a.group_id, notif))
+                ending_soon_events.append((a.group_id, _serialize_notification(notif)))
 
         if ending_soon_events:
             db.commit()
-            for gid, n in ending_soon_events:
-                await manager.broadcast(f"group:{gid}", "notification", _serialize_notification(n))
-
-        for aid in expired_ids:
-            try:
-                await close_auction_internal(db, aid, admin=None, manager=manager, namespace=namespace, reason="timer_expired")
-            except Exception as exc:
-                logger.exception("Error auto-closing auction %s: %s", aid, exc)
-                db.rollback()
     finally:
         db.close()
+
+    for gid, n_payload in ending_soon_events:
+        await manager.broadcast(f"group:{gid}", "notification", n_payload)
+
+    for aid in expired_ids:
+        # Use a dedicated fresh session per settlement so identity maps never serve stale data
+        close_db = session_factory()
+        try:
+            await close_auction_internal(
+                close_db,
+                aid,
+                admin=None,
+                manager=manager,
+                namespace=namespace,
+                reason="timer_expired",
+            )
+        except Exception as exc:
+            logger.exception("Error auto-closing auction %s: %s", aid, exc)
+            close_db.rollback()
+        finally:
+            close_db.close()

@@ -129,8 +129,9 @@ CREATE TABLE IF NOT EXISTS bids (
     bid_amount      INTEGER NOT NULL CHECK (bid_amount >= 0),
     status          VARCHAR(24) NOT NULL DEFAULT 'active_highest'
                     CHECK (status IN ('active_highest', 'outbid', 'won', 'lost', 'cancelled')),
-    idempotency_key VARCHAR(128) UNIQUE,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    idempotency_key VARCHAR(128),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (auction_id, team_id, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_bids_auction_id ON bids(auction_id, created_at DESC);

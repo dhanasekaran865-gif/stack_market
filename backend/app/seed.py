@@ -235,19 +235,20 @@ def seed_core_data(db: Session, is_demo: bool = False) -> None:
             db.add(grp)
     db.flush()
 
-    # Dedicated group-locked moderators (mod_a, mod_b, mod_c, mod_d)
+    # Dedicated group-locked moderators (mod_a..mod_d): only seeded if password is supplied via env
     for g_code, g_name in DEFAULT_GROUPS:
         grp = db.query(Group).filter(Group.group_code == g_code).first()
         mod_username = f"mod_{g_code.lower()}"
         mod = db.query(Admin).filter(Admin.username == mod_username).first()
-        if not mod and grp:
+        configured_pw = getattr(settings, f"MODERATOR_PASSWORD_{g_code}", None)
+        if not mod and grp and configured_pw and configured_pw.strip():
             mod = Admin(
                 username=mod_username,
                 email=f"{mod_username}@stackmarket.local",
                 full_name=f"{g_name} Moderator",
                 role="moderator",
                 assigned_group_id=grp.id,
-                password_hash=hash_password(f"Mod@Group{g_code}2026"),
+                password_hash=hash_password(configured_pw.strip()),
                 is_active=True,
             )
             db.add(mod)

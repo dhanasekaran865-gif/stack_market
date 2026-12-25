@@ -5,6 +5,8 @@ Covers all critical requirements from Section 14 of the Master Development Promp
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
@@ -360,6 +362,212 @@ def test_campus_nat_login_rate_limit_and_bruteforce_protection(client):
         headers=shared_ip_headers,
     )
     assert blocked.status_code == 429
+
+
+def test_timer_vs_manual_close_race_and_non_expired_guard(client, admin_headers):
+    """Timer close must not prematurely close non-expired/paused lots or double-settle on race."""
+    groups = client.get("/api/admin/groups", headers=admin_headers).json()
+    g_c = next(g for g in groups if g["group_code"] == "C")
+    # Close any prior active auction in Group C if present
+    if g_c.get("active_auction"):
+        client.post(f"/api/auctions/control/{g_c['id']}/close", headers=admin_headers)
+
+    start_r = client.post(
+        "/api/auctions/control/start",
+        json={"group_id": g_c["id"], "duration_seconds": 60},
+        headers=admin_headers,
+    )
+    assert start_r.status_code == 200, start_r.text
+    auc_id = start_r.json()["id"]
+
+    h_c2 = _login_team(client, "SM-C02", "Stack@C02")
+    assert client.post(f"/api/auctions/{auc_id}/bid", json={"amount": 50}, headers=h_c2).status_code == 200
+
+    # Non-expired lot: timer_expired close must be a no-op returning None
+    async def _check_non_expired():
+        db = SessionLocal()
+        try:
+            res = await close_auction_internal(db, auc_id, admin=None, reason="timer_expired")
+            assert res is None
+        finally:
+            db.close()
+
+    asyncio.run(_check_non_expired())
+
+    # Expire lot and race timer_expired vs manual close concurrently
+    db = SessionLocal()
+    try:
+        a = db.query(Auction).filter(Auction.id == auc_id).first()
+        a.ends_at = utcnow() - timedelta(seconds=2)
+        db.commit()
+    finally:
+        db.close()
+
+    async def _race_close():
+        db1 = SessionLocal()
+        db2 = SessionLocal()
+        try:
+            return await asyncio.gather(
+                close_auction_internal(db1, auc_id, admin=None, reason="timer_expired"),
+                close_auction_internal(db2, auc_id, admin=None, reason="admin_closed"),
+            )
+        finally:
+            db1.close()
+            db2.close()
+
+    r1, r2 = asyncio.run(_race_close())
+    assert r1 is not None and r2 is not None
+    # Exactly 1 Purchase and 1 purchase Transaction created for SM-C02 (deducted once: 500 -> 450)
+    db = SessionLocal()
+    try:
+        c2 = db.query(Team).filter(Team.team_code == "SM-C02").first()
+        assert c2.wallet_balance == 450
+        purchases = db.query(Purchase).filter(Purchase.auction_id == auc_id).all()
+        assert len(purchases) == 1
+        txs = db.query(Transaction).filter(Transaction.team_id == c2.id, Transaction.transaction_type == "purchase").all()
+        assert len(txs) == 1
+    finally:
+        db.close()
+
+
+def test_moderator_not_seeded_without_env_config(tmp_path):
+    """Moderators are NOT seeded with hardcoded passwords when MODERATOR_PASSWORD_* env vars are absent."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.database import Base
+    from app.models import Admin
+    from app.seed import seed_core_data
+    from app.config import get_settings
+
+    saved = {k: os.environ.pop(k, None) for k in ["MODERATOR_PASSWORD_A", "MODERATOR_PASSWORD_B", "MODERATOR_PASSWORD_C", "MODERATOR_PASSWORD_D"]}
+    get_settings.cache_clear()
+    try:
+        eng = create_engine(f"sqlite:///{tmp_path / 'no_mod_pw.db'}")
+        Base.metadata.create_all(bind=eng)
+        Session = sessionmaker(bind=eng)
+        db = Session()
+        try:
+            seed_core_data(db)
+            mods = db.query(Admin).filter(Admin.role == "moderator").all()
+            assert len(mods) == 0
+        finally:
+            db.close()
+            eng.dispose()
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+        get_settings.cache_clear()
+
+
+def test_public_ws_privacy_and_authorized_wallet_visibility(client, admin_headers):
+    """Public WS broadcasts must NEVER include wallet_balance; authorized admin/team endpoints still do."""
+    from app.auction_engine import manual_allocate_product
+    from app.models import Admin, Group, Product
+    from app.ws_manager import ws_manager
+
+    groups = client.get("/api/admin/groups", headers=admin_headers).json()
+    g_a = next(g for g in groups if g["group_code"] == "A")
+    teams_a = client.get(f"/api/admin/teams?group_id={g_a['id']}", headers=admin_headers).json()
+    unpurchased = [t for t in teams_a if t["purchased_count"] == 0]
+    target_team = unpurchased[0]
+    prod = g_a["category_products"][0]
+
+    with client.websocket_connect("/ws/public") as pub_ws:
+        async def _alloc():
+            db = SessionLocal()
+            try:
+                adm = db.query(Admin).filter(Admin.username == "admin").first()
+                await manual_allocate_product(
+                    db,
+                    admin=adm,
+                    group_id=g_a["id"],
+                    team_id=target_team["id"],
+                    product_id=prod["id"],
+                    price=prod["base_price"],
+                    reason="Privacy test",
+                    manager=ws_manager,
+                )
+            finally:
+                db.close()
+
+        asyncio.run(_alloc())
+        msg = pub_ws.receive_json()
+        assert msg["event"] == "group_updated"
+        assert "wallet_balance" not in json.dumps(msg["data"])
+        assert msg["data"]["unpurchased_teams"] == []
+
+    # Authorized admin overview still legitimately includes unpurchased_teams with wallet_balance
+    ov = client.get("/api/admin/overview", headers=admin_headers).json()
+    ov_a = next(g for g in ov["groups"] if g["group_code"] == "A")
+    assert len(ov_a["unpurchased_teams"]) > 0
+    assert "wallet_balance" in ov_a["unpurchased_teams"][0]
+
+
+def test_slow_ws_client_does_not_block_healthy_clients():
+    """A stalled/slow WS client times out concurrently without blocking healthy broadcast recipients."""
+    from app.ws_manager import ConnectionManager
+
+    class SlowSocket:
+        async def accept(self):
+            pass
+
+        async def send_text(self, _payload: str):
+            await asyncio.sleep(5.0)
+
+    class FastSocket:
+        def __init__(self):
+            self.messages = []
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, payload: str):
+            self.messages.append(payload)
+
+    async def _run():
+        mgr = ConnectionManager()
+        slow_ws = SlowSocket()
+        fast_ws = FastSocket()
+        await mgr.connect(slow_ws, {"group:1"}, {"role": "team", "id": 101, "group_id": 1})
+        await mgr.connect(fast_ws, {"group:1"}, {"role": "team", "id": 102, "group_id": 1})
+        await mgr.broadcast("group:1", "bid_placed", {"amount": 50})
+        assert len(fast_ws.messages) == 1
+        # Slow socket timed out and was cleaned up -> connected count drops from 2 to 1
+        assert await mgr.connected_teams_count(1) == 1
+
+    asyncio.run(_run())
+
+
+def test_bid_idempotency_scoped_per_team_and_auction(client, admin_headers):
+    """Same idempotency_key across different teams or auctions must not collide; empty string is safe."""
+    groups = client.get("/api/admin/groups", headers=admin_headers).json()
+    g_b = next(g for g in groups if g["group_code"] == "B")
+    if g_b.get("active_auction"):
+        client.post(f"/api/auctions/control/{g_b['id']}/close", headers=admin_headers)
+    auc_b = client.post("/api/auctions/control/start", json={"group_id": g_b["id"], "duration_seconds": 60}, headers=admin_headers).json()
+
+    h_b3 = _login_team(client, "SM-B03", "Stack@B03")
+    h_b4 = _login_team(client, "SM-B04", "Stack@B04")
+
+    # SM-B03 uses key "SHARED-KEY-1"
+    r1 = client.post(f"/api/auctions/{auc_b['id']}/bid", json={"amount": 50, "idempotency_key": "SHARED-KEY-1"}, headers=h_b3)
+    assert r1.status_code == 200
+    assert r1.json().get("duplicate") is not True
+
+    # SM-B04 uses the EXACT same key "SHARED-KEY-1" -> must NOT collide with SM-B03!
+    r2 = client.post(f"/api/auctions/{auc_b['id']}/bid", json={"amount": 60, "idempotency_key": "SHARED-KEY-1"}, headers=h_b4)
+    assert r2.status_code == 200
+    assert r2.json().get("duplicate") is not True
+    assert r2.json()["auction"]["highest_bidder_team_code"] == "SM-B04"
+
+    # SM-B03 retries with "" (empty string) twice -> no 500 IntegrityError
+    r3 = client.post(f"/api/auctions/{auc_b['id']}/bid", json={"amount": 70, "idempotency_key": ""}, headers=h_b3)
+    assert r3.status_code == 200
+    r4 = client.post(f"/api/auctions/{auc_b['id']}/bid", json={"amount": 80, "idempotency_key": ""}, headers=h_b4)
+    assert r4.status_code == 200
+
+    client.post(f"/api/auctions/control/{g_b['id']}/close", headers=admin_headers)
 
 
 def test_ws_presence_updates_reconnect_and_duplicates(client, admin_headers):
