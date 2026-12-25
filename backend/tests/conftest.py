@@ -11,6 +11,10 @@ os.environ["DEMO_DATABASE_URL"] = f"sqlite:///{Path(_tmpdir) / 'test_demo.db'}"
 os.environ["BCRYPT_ROUNDS"] = "4"
 os.environ["ENABLE_BACKGROUND_TIMER"] = "false"
 os.environ["JWT_SECRET"] = "test-secret-key-for-stack-market-pytest-suite"
+os.environ["MODERATOR_PASSWORD_A"] = "Mod@GroupA2026"
+os.environ["MODERATOR_PASSWORD_B"] = "Mod@GroupB2026"
+os.environ["MODERATOR_PASSWORD_C"] = "Mod@GroupC2026"
+os.environ["MODERATOR_PASSWORD_D"] = "Mod@GroupD2026"
 
 from app.config import get_settings
 
