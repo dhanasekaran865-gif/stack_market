@@ -15,7 +15,13 @@ from app.auction_engine import (
     serialize_auction,
     serialize_group_snapshot,
 )
-from app.auth import hash_password, require_admin, require_super_admin
+from app.auth import (
+    hash_password,
+    require_admin,
+    require_admin_for_group,
+    require_moderator_group_id,
+    require_super_admin,
+)
 from app.database import get_db
 from app.models import (
     Admin,
@@ -64,11 +70,14 @@ async def admin_overview(
     admin: Admin = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    summary = build_event_summary(db)
+    mod_gid = require_moderator_group_id(admin)
+    summary = build_event_summary(db, group_id=mod_gid)
     q = db.query(Group).order_by(Group.group_code.asc())
-    if admin.role == "moderator" and admin.assigned_group_id is not None:
-        q = q.filter(Group.id == admin.assigned_group_id)
+    if mod_gid is not None:
+        q = q.filter(Group.id == mod_gid)
     groups = q.all()
+    if mod_gid is not None and not groups:
+        raise HTTPException(status_code=403, detail="Moderator assigned group does not exist.")
     group_snaps = []
     for g in groups:
         connected = await ws_manager.connected_teams_count(g.id)
@@ -114,10 +123,13 @@ async def list_groups(
     admin: Admin = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
+    mod_gid = require_moderator_group_id(admin)
     q = db.query(Group).order_by(Group.group_code.asc())
-    if admin.role == "moderator" and admin.assigned_group_id is not None:
-        q = q.filter(Group.id == admin.assigned_group_id)
+    if mod_gid is not None:
+        q = q.filter(Group.id == mod_gid)
     groups = q.all()
+    if mod_gid is not None and not groups:
+        raise HTTPException(status_code=403, detail="Moderator assigned group does not exist.")
     result = []
     for g in groups:
         conn = await ws_manager.connected_teams_count(g.id)
@@ -201,7 +213,12 @@ def list_teams(
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
     q = db.query(Team)
-    if group_id is not None:
+    mod_gid = require_moderator_group_id(admin)
+    if mod_gid is not None:
+        if group_id is not None:
+            require_admin_for_group(admin, group_id)
+        q = q.filter(Team.group_id == mod_gid)
+    elif group_id is not None:
         q = q.filter(Team.group_id == group_id)
     teams = q.order_by(Team.group_id.asc(), Team.team_code.asc()).all()
     results = []
@@ -485,7 +502,12 @@ def admin_auction_history(
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
     q = db.query(Auction)
-    if group_id:
+    mod_gid = require_moderator_group_id(admin)
+    if mod_gid is not None:
+        if group_id is not None:
+            require_admin_for_group(admin, group_id)
+        q = q.filter(Auction.group_id == mod_gid)
+    elif group_id:
         q = q.filter(Auction.group_id == group_id)
     auctions = q.order_by(Auction.id.desc()).limit(limit).all()
     return [serialize_auction(db, a) for a in auctions]
@@ -499,7 +521,12 @@ def admin_all_bids(
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
     q = db.query(Bid).join(Auction, Bid.auction_id == Auction.id)
-    if group_id:
+    mod_gid = require_moderator_group_id(admin)
+    if mod_gid is not None:
+        if group_id is not None:
+            require_admin_for_group(admin, group_id)
+        q = q.filter(Auction.group_id == mod_gid)
+    elif group_id:
         q = q.filter(Auction.group_id == group_id)
     bids = q.order_by(Bid.created_at.desc(), Bid.id.desc()).limit(limit).all()
     return [
@@ -522,7 +549,7 @@ def admin_all_bids(
 @router.get("/audit-logs")
 def get_audit_logs(
     limit: int = 200,
-    admin: Admin = Depends(require_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
     logs = db.query(AuditLog).order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(limit).all()
@@ -543,7 +570,7 @@ def get_audit_logs(
 # --- Reports & Exports ---
 @router.get("/reports/summary")
 def reports_summary(
-    admin: Admin = Depends(require_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     return {
@@ -555,7 +582,7 @@ def reports_summary(
 
 @router.get("/reports/export/csv")
 def export_csv(
-    admin: Admin = Depends(require_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
     data = export_teams_csv(db)
@@ -568,7 +595,7 @@ def export_csv(
 
 @router.get("/reports/export/excel")
 def export_excel(
-    admin: Admin = Depends(require_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
     data = export_teams_excel(db)
@@ -581,7 +608,7 @@ def export_excel(
 
 @router.get("/reports/export/pdf")
 def export_pdf(
-    admin: Admin = Depends(require_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
     data = export_event_pdf(db)

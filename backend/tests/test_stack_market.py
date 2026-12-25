@@ -327,3 +327,376 @@ def test_moderator_group_locking(client, admin_headers):
     # Moderator cannot access super-admin-only endpoints
     assert client.get("/api/admin/moderators", headers=mod_a_headers).status_code == 403
 
+
+def test_campus_nat_login_rate_limit_and_bruteforce_protection(client):
+    """40 teams on a shared campus NAT IP can all log in; brute-forcing one account is blocked."""
+    rate_limiter.reset()
+    shared_ip_headers = {"CF-Connecting-IP": "151.101.1.50"}
+
+    # All 40 teams log in from the exact same campus NAT IP behind Render/Cloudflare
+    for grp in ["A", "B", "C", "D"]:
+        for idx in range(1, 11):
+            code = f"SM-{grp}{idx:02d}"
+            pw = f"Stack@{grp}{idx:02d}"
+            r = client.post(
+                "/api/auth/team/login",
+                json={"team_code": code, "password": pw},
+                headers=shared_ip_headers,
+            )
+            assert r.status_code == 200, f"NAT login failed for {code}: {r.text}"
+
+    # Brute-force protection still blocks >10 attempts on a single team_code from the same IP
+    # (SM-A01 already used 1 attempt above, so 9 more return 401 and the 11th total returns 429)
+    for _ in range(9):
+        r = client.post(
+            "/api/auth/team/login",
+            json={"team_code": "SM-A01", "password": "WrongPassword"},
+            headers=shared_ip_headers,
+        )
+        assert r.status_code == 401
+    blocked = client.post(
+        "/api/auth/team/login",
+        json={"team_code": "SM-A01", "password": "WrongPassword"},
+        headers=shared_ip_headers,
+    )
+    assert blocked.status_code == 429
+
+
+def test_ws_presence_updates_reconnect_and_duplicates(client, admin_headers):
+    """Verify real-time presence_updated events, duplicate socket deduplication, disconnect, and reconnect."""
+    rate_limiter.reset()
+    admin_tok = admin_headers["Authorization"].split(" ", 1)[1]
+    team_tok = client.post(
+        "/api/auth/team/login", json={"team_code": "SM-A01", "password": "Stack@A01"}
+    ).json()["access_token"]
+
+    with client.websocket_connect(f"/ws/live?token={admin_tok}") as admin_ws:
+        conn_msg = admin_ws.receive_json()
+        assert conn_msg["event"] == "connected"
+
+        # First socket for SM-A01 -> connected_teams becomes 1
+        with client.websocket_connect(f"/ws/live?token={team_tok}") as team_ws1:
+            assert team_ws1.receive_json()["event"] == "connected"
+            p1 = admin_ws.receive_json()
+            assert p1["event"] == "presence_updated"
+            assert p1["data"]["connected_teams"] == 1
+            gid = p1["data"]["group_id"]
+
+            # Duplicate socket for SM-A01 -> connected_teams stays 1 (deduplicated)
+            with client.websocket_connect(f"/ws/live?token={team_tok}") as team_ws2:
+                assert team_ws2.receive_json()["event"] == "connected"
+                p2 = admin_ws.receive_json()
+                assert p2["event"] == "presence_updated"
+                assert p2["data"] == {"group_id": gid, "connected_teams": 1}
+
+            # Closing duplicate socket still leaves team_ws1 connected -> stays 1
+            p3 = admin_ws.receive_json()
+            assert p3["event"] == "presence_updated"
+            assert p3["data"] == {"group_id": gid, "connected_teams": 1}
+
+        # Closing last socket -> drops to 0
+        p4 = admin_ws.receive_json()
+        assert p4["event"] == "presence_updated"
+        assert p4["data"] == {"group_id": gid, "connected_teams": 0}
+
+        # Reconnect -> back to 1
+        with client.websocket_connect(f"/ws/live?token={team_tok}") as team_ws_re:
+            assert team_ws_re.receive_json()["event"] == "connected"
+            p5 = admin_ws.receive_json()
+            assert p5["event"] == "presence_updated"
+            assert p5["data"] == {"group_id": gid, "connected_teams": 1}
+
+
+def test_moderator_full_read_write_and_ws_isolation(client, admin_headers):
+    """Verify all 4 moderators are read/write/WS isolated to their group while Super Admin has full access."""
+    rate_limiter.reset()
+    all_groups = client.get("/api/admin/groups", headers=admin_headers).json()
+    assert len(all_groups) == 4
+    g_by_code = {g["group_code"]: g["id"] for g in all_groups}
+
+    # Super Admin retains unrestricted access
+    assert len(client.get("/api/admin/teams", headers=admin_headers).json()) == 40
+    assert client.get("/api/admin/audit-logs", headers=admin_headers).status_code == 200
+    assert client.get("/api/admin/reports/summary", headers=admin_headers).status_code == 200
+
+    mod_tokens = {}
+    for code in ["A", "B", "C", "D"]:
+        r = client.post(
+            "/api/auth/admin/login",
+            json={"username": f"mod_{code.lower()}", "password": f"Mod@Group{code}2026"},
+        )
+        assert r.status_code == 200, r.text
+        tok = r.json()["access_token"]
+        mod_tokens[code] = tok
+        h = {"Authorization": f"Bearer {tok}"}
+        my_gid = g_by_code[code]
+
+        # Overview & groups scoped to assigned group only
+        ov = client.get("/api/admin/overview", headers=h).json()
+        assert len(ov["groups"]) == 1
+        assert ov["groups"][0]["id"] == my_gid
+
+        # Teams scoped to assigned group only
+        teams = client.get("/api/admin/teams", headers=h).json()
+        assert len(teams) == 10
+        assert all(t["group_id"] == my_gid for t in teams)
+
+        # Cross-group queries rejected with 403
+        other_gid = g_by_code["B" if code != "B" else "A"]
+        assert client.get(f"/api/admin/teams?group_id={other_gid}", headers=h).status_code == 403
+        assert client.get(f"/api/admin/auctions/history?group_id={other_gid}", headers=h).status_code == 403
+        assert client.get(f"/api/admin/bids?group_id={other_gid}", headers=h).status_code == 403
+
+        # Same-group queries succeed & contain only own group records
+        hist = client.get("/api/admin/auctions/history", headers=h)
+        assert hist.status_code == 200
+        assert all(a["group_id"] == my_gid for a in hist.json())
+        bids = client.get("/api/admin/bids", headers=h)
+        assert bids.status_code == 200
+        assert all(b["group_name"] == f"Group {code}" for b in bids.json())
+
+        # Global audit logs & reports restricted to Super Admin
+        assert client.get("/api/admin/audit-logs", headers=h).status_code == 403
+        assert client.get("/api/admin/reports/summary", headers=h).status_code == 403
+        assert client.get("/api/admin/reports/export/csv", headers=h).status_code == 403
+        assert client.get("/api/admin/reports/export/excel", headers=h).status_code == 403
+        assert client.get("/api/admin/reports/export/pdf", headers=h).status_code == 403
+
+    # WebSocket channel isolation: mod_a does NOT receive Group B presence; mod_b and Super Admin DO
+    admin_tok = admin_headers["Authorization"].split(" ", 1)[1]
+    b1_tok = client.post(
+        "/api/auth/team/login", json={"team_code": "SM-B01", "password": "Stack@B01"}
+    ).json()["access_token"]
+
+    with client.websocket_connect(f"/ws/live?token={admin_tok}") as admin_ws, \
+         client.websocket_connect(f"/ws/live?token={mod_tokens['A']}") as mod_a_ws, \
+         client.websocket_connect(f"/ws/live?token={mod_tokens['B']}") as mod_b_ws:
+        assert admin_ws.receive_json()["event"] == "connected"
+        mod_a_conn = mod_a_ws.receive_json()
+        assert mod_a_conn["data"]["channels"] == [f"admin:group:{g_by_code['A']}", f"group:{g_by_code['A']}"]
+        mod_b_conn = mod_b_ws.receive_json()
+        assert mod_b_conn["data"]["channels"] == [f"admin:group:{g_by_code['B']}", f"group:{g_by_code['B']}"]
+
+        with client.websocket_connect(f"/ws/live?token={b1_tok}") as b1_ws:
+            assert b1_ws.receive_json()["event"] == "connected"
+            assert admin_ws.receive_json()["data"] == {"group_id": g_by_code["B"], "connected_teams": 1}
+            assert mod_b_ws.receive_json()["data"] == {"group_id": g_by_code["B"], "connected_teams": 1}
+
+            # Verify mod_a received nothing from Group B (ping/pong returns immediately without queued Group B event)
+            mod_a_ws.send_text("ping")
+            assert mod_a_ws.receive_json()["event"] == "pong"
+
+
+def test_spoofed_xff_and_account_level_bruteforce_protection(client):
+    """Spoofed leftmost X-Forwarded-For headers cannot bypass per-account brute-force limits."""
+    rate_limiter.reset()
+
+    # Attacker rotates fake leftmost X-Forwarded-For IPs while targeting SM-A03
+    for i in range(10):
+        r = client.post(
+            "/api/auth/team/login",
+            json={"team_code": "SM-A03", "password": "BadPassword"},
+            headers={"X-Forwarded-For": f"10.0.0.{i}, 198.51.100.77"},
+        )
+        assert r.status_code == 401
+    # 11th attempt from same rightmost trusted IP (even with a new spoofed leftmost IP) is blocked
+    blocked_same_rightmost = client.post(
+        "/api/auth/team/login",
+        json={"team_code": "SM-A03", "password": "BadPassword"},
+        headers={"X-Forwarded-For": "172.16.9.9, 198.51.100.77"},
+    )
+    assert blocked_same_rightmost.status_code == 429
+
+    # Even if attacker rotates completely different real client IPs (CF-Connecting-IP),
+    # IP-independent per-account limit blocks at attempt 16
+    rate_limiter.reset()
+    for i in range(15):
+        r = client.post(
+            "/api/auth/team/login",
+            json={"team_code": "SM-A04", "password": "BadPassword"},
+            headers={"CF-Connecting-IP": f"151.101.2.{i}"},
+        )
+        assert r.status_code == 401
+    blocked_acct = client.post(
+        "/api/auth/team/login",
+        json={"team_code": "SM-A04", "password": "BadPassword"},
+        headers={"CF-Connecting-IP": "151.101.3.99"},
+    )
+    assert blocked_acct.status_code == 429
+
+    # Same IP-independent per-account protection for admin/moderator login
+    for i in range(10):
+        r = client.post(
+            "/api/auth/admin/login",
+            json={"username": "admin", "password": "WrongAdminPassword"},
+            headers={"CF-Connecting-IP": f"151.101.4.{i}"},
+        )
+        assert r.status_code == 401
+    blocked_admin = client.post(
+        "/api/auth/admin/login",
+        json={"username": "admin", "password": "WrongAdminPassword"},
+        headers={"CF-Connecting-IP": "151.101.4.200"},
+    )
+    assert blocked_admin.status_code == 429
+
+
+def test_moderator_fail_closed_and_overview_summary_isolation(client, admin_headers):
+    """Moderators with missing/invalid assigned_group_id fail closed; valid moderators see only scoped summary."""
+    from app.auth import hash_password
+    from app.models import Admin
+
+    rate_limiter.reset()
+    # Valid moderator overview summary is scoped to their 1 group (10 teams), while Super Admin sees 40 teams
+    super_ov = client.get("/api/admin/overview", headers=admin_headers).json()
+    assert super_ov["summary"]["total_teams"] == 40
+    assert super_ov["summary"]["total_groups"] == 4
+
+    mod_a_tok = client.post(
+        "/api/auth/admin/login", json={"username": "mod_a", "password": "Mod@GroupA2026"}
+    ).json()["access_token"]
+    mod_ov = client.get("/api/admin/overview", headers={"Authorization": f"Bearer {mod_a_tok}"}).json()
+    assert mod_ov["summary"]["total_teams"] == 10
+    assert mod_ov["summary"]["total_groups"] == 1
+
+    # Create a broken moderator with assigned_group_id = None -> must fail closed everywhere
+    db = SessionLocal()
+    try:
+        broken_mod = Admin(
+            username="mod_unassigned",
+            full_name="Unassigned Mod",
+            role="moderator",
+            assigned_group_id=None,
+            password_hash=hash_password("Mod@Unassigned1"),
+            is_active=True,
+        )
+        db.add(broken_mod)
+        db.commit()
+    finally:
+        db.close()
+
+    broken_tok = client.post(
+        "/api/auth/admin/login", json={"username": "mod_unassigned", "password": "Mod@Unassigned1"}
+    ).json()["access_token"]
+    bh = {"Authorization": f"Bearer {broken_tok}"}
+
+    assert client.get("/api/admin/overview", headers=bh).status_code == 403
+    assert client.get("/api/admin/groups", headers=bh).status_code == 403
+    assert client.get("/api/admin/teams", headers=bh).status_code == 403
+    assert client.get("/api/admin/auctions/history", headers=bh).status_code == 403
+    assert client.get("/api/admin/bids", headers=bh).status_code == 403
+    assert client.post("/api/auctions/control/start", json={"group_id": 1}, headers=bh).status_code == 403
+
+    try:
+        with client.websocket_connect(f"/ws/live?token={broken_tok}") as ws:
+            ws.receive_json()
+            assert False, "Expected WebSocket close for unassigned moderator"
+    except Exception:
+        pass
+
+
+def test_stale_ws_cleanup_updates_presence_and_broadcasts():
+    """Dead team sockets pruned during broadcast emit presence_updated and update connected_teams_count."""
+    from app.ws_manager import ConnectionManager
+
+    class DeadTeamSocket:
+        async def accept(self):
+            pass
+
+        async def send_text(self, _payload: str):
+            raise RuntimeError("stale broken pipe")
+
+    class HealthyAdminSocket:
+        def __init__(self):
+            self.messages = []
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, payload: str):
+            self.messages.append(payload)
+
+    async def _run():
+        import json
+
+        mgr = ConnectionManager()
+        admin_ws = HealthyAdminSocket()
+        dead_team_ws = DeadTeamSocket()
+        await mgr.connect(admin_ws, {"admin"}, {"role": "super_admin", "id": 1})
+        await mgr.connect(dead_team_ws, {"group:1"}, {"role": "team", "id": 99, "group_id": 1})
+        assert await mgr.connected_teams_count(1) == 1
+
+        await mgr.broadcast("group:1", "ping_test", {"ok": True})
+        assert await mgr.connected_teams_count(1) == 0
+        assert len(admin_ws.messages) == 1
+        evt = json.loads(admin_ws.messages[0])
+        assert evt["event"] == "presence_updated"
+        assert evt["data"] == {"group_id": 1, "connected_teams": 0}
+
+    asyncio.run(_run())
+
+
+def test_render_proxy_client_ip_extraction_and_header_spoofing(client):
+    """Verify _client_ip priority, trusted/untrusted peers, forged XFF, missing, and malformed headers."""
+    from types import SimpleNamespace
+    from app.routers.auth import _client_ip
+
+    def _req(peer_host, headers):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_host) if peer_host else None,
+            headers={k.lower(): v for k, v in headers.items()},
+        )
+
+    # 1. Missing headers -> falls back to peer
+    assert _client_ip(_req("93.184.216.34", {})) == "93.184.216.34"
+    assert _client_ip(_req("10.0.0.2", {})) == "10.0.0.2"
+
+    # 2. Untrusted public peer spoofing headers -> ignores all forwarded headers
+    assert _client_ip(_req("93.184.216.34", {
+        "CF-Connecting-IP": "9.10.11.12",
+        "True-Client-IP": "5.6.7.8",
+        "X-Forwarded-For": "1.2.3.4",
+    })) == "93.184.216.34"
+
+    # 3. Header priority: CF-Connecting-IP takes precedence over True-Client-IP behind trusted proxy
+    assert _client_ip(_req("10.0.0.2", {
+        "CF-Connecting-IP": "151.101.1.69",
+        "True-Client-IP": "104.16.132.229",
+        "X-Forwarded-For": "1.2.3.4, 151.101.1.69, 10.0.0.2",
+    })) == "151.101.1.69"
+
+    # 4. Optional True-Client-IP works when CF-Connecting-IP is absent behind trusted proxy
+    assert _client_ip(_req("10.0.0.2", {
+        "True-Client-IP": "104.16.132.229",
+        "X-Forwarded-For": "1.2.3.4",
+    })) == "104.16.132.229"
+
+    # 5. X-Forwarded-For alone is NEVER trusted as fallback -> falls back to peer
+    assert _client_ip(_req("10.0.0.2", {"X-Forwarded-For": "1.2.3.4, 151.101.1.69"})) == "10.0.0.2"
+
+    # 6. Malformed or empty header values -> safely falls back to peer (or valid True-Client-IP if CF is malformed)
+    assert _client_ip(_req("10.0.0.2", {"CF-Connecting-IP": "not-an-ip", "True-Client-IP": "bad-ip"})) == "10.0.0.2"
+    assert _client_ip(_req("10.0.0.2", {"CF-Connecting-IP": "", "X-Forwarded-For": "1.2.3.4"})) == "10.0.0.2"
+    assert _client_ip(_req("10.0.0.2", {"CF-Connecting-IP": "bad", "True-Client-IP": "104.16.132.229"})) == "104.16.132.229"
+
+    # 7. Integration: rotating forged XFF behind Render edge CF-Connecting-IP still hits 429 on 11th attempt
+    rate_limiter.reset()
+    for i in range(10):
+        r = client.post(
+            "/api/auth/team/login",
+            json={"team_code": "SM-A05", "password": "BadPassword"},
+            headers={
+                "CF-Connecting-IP": "151.101.1.88",
+                "X-Forwarded-For": f"1.1.1.{i}, 151.101.1.88, 10.0.0.{i}",
+            },
+        )
+        assert r.status_code == 401
+    blocked = client.post(
+        "/api/auth/team/login",
+        json={"team_code": "SM-A05", "password": "BadPassword"},
+        headers={
+            "CF-Connecting-IP": "151.101.1.88",
+            "X-Forwarded-For": "8.8.8.8, 151.101.1.88, 10.0.0.99",
+        },
+    )
+    assert blocked.status_code == 429
+

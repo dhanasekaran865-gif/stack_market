@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -17,15 +17,32 @@ from sqlalchemy.orm import Session
 from app.models import Auction, Bid, Category, Group, Purchase, Team, Transaction, ensure_utc
 
 
-def build_event_summary(db: Session) -> Dict[str, Any]:
-    total_teams = db.query(func.count(Team.id)).scalar() or 0
-    total_groups = db.query(func.count(Group.id)).scalar() or 0
+def build_event_summary(db: Session, group_id: Optional[int] = None) -> Dict[str, Any]:
+    t_q = db.query(func.count(Team.id))
+    g_q = db.query(func.count(Group.id))
+    c_a_q = db.query(func.count(Auction.id)).filter(Auction.status == "closed")
+    a_a_q = db.query(func.count(Auction.id)).filter(Auction.status.in_(["live", "paused"]))
+    s_q = db.query(func.coalesce(func.sum(Purchase.winning_amount), 0))
+    b_q = db.query(func.count(Bid.id))
+    p_q = db.query(func.count(Purchase.id))
+
+    if group_id is not None:
+        t_q = t_q.filter(Team.group_id == group_id)
+        g_q = g_q.filter(Group.id == group_id)
+        c_a_q = c_a_q.filter(Auction.group_id == group_id)
+        a_a_q = a_a_q.filter(Auction.group_id == group_id)
+        s_q = s_q.filter(Purchase.group_id == group_id)
+        b_q = b_q.join(Auction, Bid.auction_id == Auction.id).filter(Auction.group_id == group_id)
+        p_q = p_q.filter(Purchase.group_id == group_id)
+
+    total_teams = t_q.scalar() or 0
+    total_groups = g_q.scalar() or 0
     total_categories = db.query(func.count(Category.id)).scalar() or 0
-    completed_auctions = db.query(func.count(Auction.id)).filter(Auction.status == "closed").scalar() or 0
-    active_auctions = db.query(func.count(Auction.id)).filter(Auction.status.in_(["live", "paused"])).scalar() or 0
-    total_spent = db.query(func.coalesce(func.sum(Purchase.winning_amount), 0)).scalar() or 0
-    total_bids = db.query(func.count(Bid.id)).scalar() or 0
-    total_purchases = db.query(func.count(Purchase.id)).scalar() or 0
+    completed_auctions = c_a_q.scalar() or 0
+    active_auctions = a_a_q.scalar() or 0
+    total_spent = s_q.scalar() or 0
+    total_bids = b_q.scalar() or 0
+    total_purchases = p_q.scalar() or 0
 
     return {
         "total_teams": total_teams,
